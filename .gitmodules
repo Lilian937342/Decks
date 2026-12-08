@@ -1,0 +1,3 @@
+[submodule "Music-Deck"]
+	path = Music-Deck
+	url = git@github.com:Lilian937342/Music-Deck.git
