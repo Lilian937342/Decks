@@ -20,13 +20,18 @@ deck_root/
 │       ├── front.html           # Entry HTML (checked in order: front.html, app.html, index.html)
 │       ├── back.html            # Optional — enables 3D two-sided flip cards when present
 │       ├── *.css                # Inlined automatically when linked via `<link rel="stylesheet">`
-│       └── *.js                 # Inlined automatically when linked via `<script src="...">`
+│       └── *.js                 # Loaded automatically when linked via `<script src="...">`
 ├── media/                       # Optional — static assets (images, audio, fonts, JSON, etc.)
 └── settings/ (or dashboard/)    # Optional — full-page deck dashboard / settings webapp
     ├── index.html               # Entry HTML (checked in order: index.html, app.html, front.html)
     ├── *.css
     └── *.js
 ```
+
+### SDK Source Files (`src/`)
+- `src/algorithm-bridge.ts` — Typed Web Worker bridge (`createWorkerBridge`, `createSqlProxy`, Drizzle `sqlite-proxy` adapter).
+- `src/iframe-bridge.ts` — Typed iframe bridges for card templates (`createCardBridge`) and `/settings` dashboards (`createSettingsBridge`).
+- `src/index.ts` — Barrel re-export of all worker and iframe bridge helpers and TypeScript types.
 
 ### Validation Rules on `.zip` Import
 - **Required**: `metadata.json`, `algorithm.js`, one `.sqlite`/`.sqlite3`/`.db` file at the deck root, and a `models/` directory containing at least one file.
@@ -84,16 +89,15 @@ deck_root/
 
 ### Using Drizzle ORM (`drizzle-orm/sqlite-proxy`)
 
-The SDK's `createSqlProxy` exposes a `drizzleCallback` adapter ready for Drizzle ORM:
+The worker bridge exposes a built-in `bridge.sql` proxy (also available standalone via `createSqlProxy`) with a `drizzleCallback` adapter ready for Drizzle ORM:
 
 ```ts
 import { drizzle } from 'drizzle-orm/sqlite-proxy';
 import * as schema from './schema';
-import { createWorkerBridge, createSqlProxy } from './algorithm-bridge';
+import { createWorkerBridge } from './algorithm-bridge';
 
 const bridge = createWorkerBridge({ /* handlers */ });
-const sqlProxy = createSqlProxy(bridge.requestHost);
-const db = drizzle(sqlProxy.drizzleCallback, { schema });
+const db = drizzle(bridge.sql.drizzleCallback, { schema });
 ```
 
 ---
@@ -179,7 +183,7 @@ Every outgoing message from the worker must include `bridge: bridgeId` (handled 
 ### Complete `algorithm.js` Example
 
 ```ts
-import { createSqlProxy, createWorkerBridge, type DeckCard } from './algorithm-bridge';
+import { createWorkerBridge, type DeckCard } from './algorithm-bridge';
 
 interface DeckState {
   dailyNewLimit: number;
@@ -195,13 +199,13 @@ const bridge = createWorkerBridge<DeckState>({
   },
 
   async onUrgency() {
-    const row = await sql.get('SELECT COUNT(*) FROM cards WHERE due_at <= ?', [Date.now()]);
+    const row = await bridge.sql.get('SELECT COUNT(*) FROM cards WHERE due_at <= ?', [Date.now()]);
     const dueCount = Number(row?.[0] ?? 0);
     return { urgency: dueCount > 0 ? 1.2 : 0.6 };
   },
 
   async onQueue({ limit = 3 }) {
-    const rows = await sql.all(
+    const rows = await bridge.sql.all(
       'SELECT id, front, back, audio, reps, model FROM cards ORDER BY due_at ASC LIMIT ?',
       [limit],
     );
@@ -238,7 +242,7 @@ const bridge = createWorkerBridge<DeckState>({
     };
 
     const delta = rating === 1 ? 0 : 1;
-    await sql.run(
+    await bridge.sql.run(
       'UPDATE cards SET reps = reps + ?, due_at = ? WHERE id = ?',
       [delta, Date.now() + intervalsMs[rating], id],
     );
@@ -246,15 +250,15 @@ const bridge = createWorkerBridge<DeckState>({
     return { ok: true, rating, flipped };
   },
 });
-
-const sql = createSqlProxy(bridge.requestHost);
 ```
 
 ---
 
 ## 5. Card Templates (`models/**`)
 
-Cards render inside sandboxed iframes (`sandbox="allow-scripts allow-forms allow-modals allow-popups"`) loaded from in-memory `Blob` URLs.
+Cards render inside sandboxed iframes:
+- **Browser web**: Served via the `/sw-data.js` Service Worker under `/__data__/__card__/<id>.html` with `sandbox="allow-scripts allow-forms allow-same-origin"`.
+- **Native mobile (iOS / Android)**: Loaded from an in-memory `Blob` URL with `sandbox="allow-scripts allow-forms"`.
 
 ### Single-Sided vs. Two-Sided Flip Cards
 - **Single-sided card**: Folder contains `front.html`, `app.html`, or `index.html` (and **no** `back.html`). Renders one interactive iframe.
@@ -265,8 +269,9 @@ Cards render inside sandboxed iframes (`sandbox="allow-scripts allow-forms allow
   - Both sides receive a `flipped` event whenever the card flips.
 
 ### Asset Resolution & Media Loading
-1. **Inlined local CSS & JS**:
-   - `<link rel="stylesheet" href="...">` and `<script src="...">` referencing local files are read and inlined into the Blob HTML automatically.
+1. **Local CSS & JS (DOM-parsed, confined to deck root)**:
+   - `<link rel="stylesheet" href="...">` referencing local files is read and inlined into `<style>` tags so relative CSS `url(...)` rules resolve against `<base href>` (`media/`).
+   - `<script src="...">` referencing local files is served directly through `/__data__/...` on browser web (preserving real filenames in DevTools and relative ES module `import`s) and safely inlined on native mobile / fallback environments.
    - Bounded `../` relative paths are supported up to **2 ancestor directories** above the HTML folder, strictly confined inside `deck_root/` (e.g. `../shared.css` or `../../common/theme.css`).
 2. **Static media via `<base href>`**:
    - The host injects `<base href="...">` pointing to `deck_root/media/` (served natively via Capacitor on mobile and via the `/__data__/` Service Worker from IndexedDB in browser).
@@ -308,7 +313,27 @@ const card = createCardBridge<CardData, CardState>({
   },
 });
 
-// Trigger swipe & review programmatically (rating 1..4 or 'left' | 'down' | 'right' | 'up')
+// 1. Flip a two-sided card programmatically
+document.getElementById('flipBtn')?.addEventListener('click', () => {
+  card.haptic('light');
+  void card.flip(); // or card.flip('back') / card.flip(true)
+});
+
+// 2. Allow dragging the card out from a specific handle inside the iframe
+//    (Sets `touch-action: none` and hands off pointer tracking to the host app)
+const headerEl = document.getElementById('dragHandle');
+if (headerEl) {
+  card.bindDragHandle(headerEl);
+}
+// Or call manually on pointerdown:
+// el.addEventListener('pointerdown', (e) => card.startDrag(e));
+
+// 3. Trigger mobile haptic feedback ('light' | 'medium' | 'heavy' | 'success' | 'warning' | 'error' | 'selection' | { type: 'vibrate', duration: 30 })
+document.getElementById('checkBtn')?.addEventListener('click', () => {
+  card.haptic('success');
+});
+
+// 4. Trigger swipe & review programmatically (rating 1..4 or 'left' | 'down' | 'right' | 'up')
 document.querySelectorAll<HTMLButtonElement>('[data-rating]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const rating = Number(btn.dataset.rating) as 1 | 2 | 3 | 4;
@@ -322,16 +347,67 @@ document.querySelectorAll<HTMLButtonElement>('[data-rating]').forEach((btn) => {
 
 #### Card Bridge API Summary
 
-| Method | Description |
-| --- | --- |
-| `card.ready` | `Promise<CardStatePayload>` resolving once the host sends the initial `state`. |
-| `card.onState(fn)` | Subscribes to card context (`cardId`, `subjectId`, `subjectName`, `side`, `hasBack`, `isFlipped`, `hasFlipped`, `data`, `state`). |
-| `card.onFlipped(fn)` | Subscribes to flip notifications (`isFlipped`, `hasFlipped`, `flipCount`, `side`). |
-| `card.flip(force?)` | Flips a two-sided card (or forces front/back when boolean is passed). |
-| `card.updateEndState(endState, summary?)` | Merges `endState` into `card.endState` (sent to `algorithm.js` on review) and sets optional short bucket `summary`. |
-| `card.sort(ratingOrDir)` | Animates the card off the pile and triggers review (`1 \| 2 \| 3 \| 4` or `'left' \| 'down' \| 'right' \| 'up'`). |
-| `card.review({ rating?, direction?, endState?, autoSwipe? })` | Sends a review directly to `algorithm.js` (set `autoSwipe: true` to also swipe the card away). |
-| `card.getState()` | Explicitly fetches the latest card context from the host. |
+| Method | Raw `postMessage` Action | Description |
+| --- | --- | --- |
+| `card.ready` | — | `Promise<CardStatePayload>` resolving once the host sends the initial `state`. |
+| `card.onState(fn)` | incoming `state` | Subscribes to card context (`cardId`, `subjectId`, `subjectName`, `side`, `hasBack`, `isFlipped`, `hasFlipped`, `data`, `state`). |
+| `card.onFlipped(fn)` | incoming `flipped` | Subscribes to flip notifications (`isFlipped`, `hasFlipped`, `flipCount`, `side`). |
+| `card.flip(force?)` | `flip` (`{ flipped? \| toSide? }`) | Flips a two-sided card (pass `boolean` or `'front' \| 'back'` to force a side, or omit to toggle). |
+| `card.startDrag(eventOrPos)` | `dragStart` (`{ x, y, pointerId?, pointerType? }`) | Starts a card swipe drag from inside the iframe; the host takes over `pointermove` and `pointerup` tracking immediately. Use `touch-action: none` on draggable regions. |
+| `card.bindDragHandle(el, opts?)` | `dragStart` | Convenience helper that sets `touch-action: none` and forwards `pointerdown` on `el` to `card.startDrag`. |
+| `card.haptic(input?)` | `haptic` (`{ type, style?, notificationType?, duration? }`) | Triggers native Capacitor Haptics on mobile (`light`, `medium`, `heavy`, `success`, `warning`, `error`, `selection`, or `{ type: 'vibrate', duration }`), respecting the user's haptics setting. |
+| `card.updateEndState(endState, summary?)` | `updateState` | Merges `endState` into `card.endState` (sent to `algorithm.js` on review) and sets optional short bucket `summary`. |
+| `card.sort(ratingOrDir)` | `sort` | Animates the card off the pile and triggers review (`1 \| 2 \| 3 \| 4` or `'left' \| 'down' \| 'right' \| 'up'`). |
+| `card.review({ rating?, direction?, endState?, autoSwipe? })` | `review` | Sends a review directly to `algorithm.js` (set `autoSwipe: true` to also swipe the card away). |
+| `card.getState()` | `getState` | Explicitly fetches the latest card context from the host. |
+
+#### Detailed Iframe Event Reference (Raw `postMessage`)
+
+If you are not using `iframe-bridge.ts`, you can post events directly via `window.parent.postMessage(...)`. Including `card: cardId` is recommended (and optional—the host also identifies the owning card from `event.source`).
+
+1. **Flip card (`flip` / `card:flip`)**
+   ```js
+   // Toggle front <-> back
+   window.parent.postMessage({ card: cardId, action: 'flip', payload: {} }, '*');
+   // Force a specific side
+   window.parent.postMessage({ card: cardId, action: 'flip', payload: { toSide: 'back' } }, '*');
+   // Or boolean: { flipped: true | false }
+   ```
+   If `requestId` is provided, replies `{ ok: boolean, hasBack: boolean, isFlipped: boolean, hasFlipped: boolean, flipCount: number }`.
+
+2. **Start card swipe drag (`dragStart` / `drag:start`)**
+   Lets designated regions inside an interactive iframe initiate a normal host card drag. Set `touch-action: none` on the draggable element so mobile browsers do not cancel the gesture to scroll.
+   ```js
+   handleEl.style.touchAction = 'none';
+   handleEl.addEventListener('pointerdown', (e) => {
+     if (e.button !== 0 && e.pointerType === 'mouse') return;
+     window.parent.postMessage({
+       card: cardId,
+       action: 'dragStart',
+       payload: {
+         x: e.clientX,             // iframe-local coordinates (converted to host viewport automatically)
+         y: e.clientY,
+         pointerId: e.pointerId,
+         pointerType: e.pointerType,
+       },
+     }, '*');
+   });
+   ```
+   - Once received, the host disables pointer events on the iframe and tracks `pointermove` and `pointerup` directly on the main window (with an automatic touch-capture relay fallback on mobile WebViews).
+   - Pass `coordinateSpace: 'host'` only if you already converted coordinates to host viewport space.
+
+3. **Haptic feedback (`haptic` / `haptics` / `vibrate`)**
+   Available in both **card** iframes and **`/settings`** dashboards. Uses native `@capacitor/haptics` on iOS/Android with a `navigator.vibrate` fallback on mobile web, and automatically respects the user's **Haptic feedback** app preference.
+   ```js
+   // Impact: 'light' | 'medium' | 'heavy'
+   window.parent.postMessage({ action: 'haptic', payload: { type: 'impact', style: 'medium' } }, '*');
+   // Notification: 'success' | 'warning' | 'error'
+   window.parent.postMessage({ action: 'haptic', payload: { type: 'notification', notificationType: 'success' } }, '*');
+   // Selection tick: 'selection' | 'selectionStart' | 'selectionChanged' | 'selectionEnd'
+   window.parent.postMessage({ action: 'haptic', payload: { type: 'selection' } }, '*');
+   // Timed vibration (clamped 10–1000 ms)
+   window.parent.postMessage({ action: 'haptic', payload: { type: 'vibrate', duration: 35 } }, '*');
+   ```
 
 ---
 
@@ -386,6 +462,7 @@ document.getElementById('saveBtn')!.addEventListener('click', async () => {
 | `settings.patchState(patch)` | Shallow-merges `patch` into the persisted `state` object and notifies the live `algorithm.js` worker. |
 | `settings.sql` | Direct SQL proxy (`run`, `all`, `get`, `values`, `drizzleCallback`) against the deck's `.sqlite` database. |
 | `settings.refreshQueue()` | Refreshes the active card queue if this deck is currently on screen. |
+| `settings.haptic(input?)` | Triggers native mobile haptic feedback (`light`, `medium`, `heavy`, `success`, `warning`, `error`, `selection`, or `{ type: 'vibrate', duration }`). |
 
 ---
 
